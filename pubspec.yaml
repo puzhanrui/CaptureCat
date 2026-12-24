@@ -58,10 +58,6 @@ dependencies:
   re_highlight: ^0.0.3
   archive: ^4.7.1
 
-# device_info_plus 12.4.0 起引用 isiOSAppOnVision，需 Xcode 26.1+；CI macos-15 的 Xcode 较旧，固定 12.3.0
-dependency_overrides:
-  device_info_plus: 12.3.0
-  win32: 5.15.0
 
 dev_dependencies:
   flutter_test:
