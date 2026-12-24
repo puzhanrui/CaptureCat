@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Checkout source
@@ -35,6 +35,15 @@ jobs:
 
       - name: Flutter pub get
         run: flutter pub get
+
+      # device_info_plus 12.4+/13 原生引用 isiOSAppOnVision，需 Xcode 26.1+；
+      # macos-15 的 Xcode 较旧，patch 成 NO（本 App 不用该字段，真机 iOS 15 本来就是 NO）
+      - name: Patch device_info_plus for older Xcode
+        run: |
+          set -e
+          find "$HOME/.pub-cache" -path "*device_info_plus*" -name "FPPDeviceInfoPlusPlugin.m" -print
+          find "$HOME/.pub-cache" -path "*device_info_plus*" -name "FPPDeviceInfoPlusPlugin.m" -exec sed -i '' 's/\[info isiOSAppOnVision\]/NO/g' {} +
+          grep -rn "isiOSAppOnVision" "$HOME/.pub-cache"/hosted/pub.dev/device_info_plus-*/ios/ || echo "patched ok"
 
       - name: Pod install
         run: |
