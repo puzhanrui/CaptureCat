@@ -1,0 +1,107 @@
+name: Build CaptureCat TrollStore IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to upload IPA to (leave empty to skip)'
+        required: false
+        type: string
+      asset_name:
+        description: 'IPA asset filename in the release'
+        required: false
+        default: 'CaptureCat-v1.0.0.ipa'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter pub get
+        run: flutter pub get
+
+      - name: Pod install
+        run: |
+          cd ios
+          pod install --repo-update
+
+      - name: Build unsigned iOS release
+        run: flutter build ios --release --no-codesign
+
+      - name: Package TrollStore IPA
+        run: |
+          set -e
+          APP="build/ios/iphoneos/Runner.app"
+          test -d "$APP" || { echo "ERROR: app bundle not found"; ls build/ios/iphoneos/ || true; exit 1; }
+          echo "=== PlugIns (PacketTunnel extension must exist) ==="
+          ls -la "$APP/PlugIns/" || { echo "ERROR: no PlugIns"; exit 1; }
+          test -d "$APP/PlugIns/ProxyPin.appex" || { echo "ERROR: ProxyPin.appex missing"; exit 1; }
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/PlugIns/ProxyPin.appex/Info.plist"
+          # ad-hoc 重签：frameworks -> 扩展（带其 entitlements）-> 主 App（带其 entitlements）
+          # TrollStore 安装时据此保留 NetworkExtension / App Group 权限
+          find "$APP/Frameworks" -maxdepth 1 -name "*.framework" -print0 2>/dev/null | while IFS= read -r -d '' fw; do
+            codesign --force --sign - --timestamp=none "$fw" 2>/dev/null || true
+          done
+          codesign --force --sign - --timestamp=none --entitlements ios/ProxyPin/ProxyPin.entitlements "$APP/PlugIns/ProxyPin.appex"
+          codesign --force --sign - --timestamp=none --entitlements ios/Runner/Runner.entitlements "$APP"
+          codesign -d --entitlements :- "$APP" 2>/dev/null | head -40 || true
+          rm -rf build/Payload build/CaptureCat-v1.0.0.ipa
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -qry CaptureCat-v1.0.0.ipa Payload
+          shasum -a 256 CaptureCat-v1.0.0.ipa
+          ls -lh CaptureCat-v1.0.0.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CaptureCat-v1.0.0-TrollStore-IPA
+          path: build/CaptureCat-v1.0.0.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload IPA to Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          IPA_NAME: ${{ inputs.asset_name }}
+        run: |
+          set -e
+          cp build/CaptureCat-v1.0.0.ipa "build/$IPA_NAME"
+          RELEASE_ID=""
+          for i in 1 2 3 4 5 6 7 8; do
+            REL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/releases/tags/$RELEASE_TAG")
+            RELEASE_ID=$(echo "$REL" | python3 -c "import json,sys; d=json.loads(sys.stdin.read(),strict=False); print(d.get('id',''))" 2>/dev/null || true)
+            if [ -n "$RELEASE_ID" ]; then echo "release_id=$RELEASE_ID"; break; fi
+            sleep 8
+          done
+          if [ -z "$RELEASE_ID" ]; then echo "ERROR: cannot resolve release id"; exit 1; fi
+          UPLOAD_URL="https://uploads.github.com/repos/${{ github.repository }}/releases/$RELEASE_ID/assets?name=$IPA_NAME"
+          for i in 1 2 3 4 5 6; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" --data-binary @"build/$IPA_NAME" "$UPLOAD_URL")
+            echo "upload attempt $i: http=$code"
+            if [ "$code" = "201" ]; then echo "Release upload done."; exit 0; fi
+            sleep 10
+          done
+          echo "ERROR: release upload failed after retries"; exit 1
